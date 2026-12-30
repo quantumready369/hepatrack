@@ -1528,12 +1528,35 @@ async function mgScanFiles(fl) {
   if (!base) { S.mg.msg = 'Enter your MedGemma Colab or server URL first.'; render(); return; }
   const files = [...fl].slice(0, 5);
   if (!files.length) return;
-  S.mg.msg = 'Connecting to MedGemma 2… (takes ~20–40s)'; render();
+  S.mg.msg = 'Uploading report to MedGemma 2… (takes ~20–40s)'; render();
   try {
-    const { Client } = await import('https://esm.sh');
-    const app = await Client.connect(base);
-    const result = await app.predict('/extract_hbv', [files]);
-    const rawJson = typeof result.data[0] === 'string' ? result.data[0] : JSON.stringify(result.data[0]);
+    const fd = new FormData();
+    files.forEach(f => fd.append('files', f));
+    const up = await fetch(base + '/gradio_api/upload', { method: 'POST', body: fd });
+    if (!up.ok) throw new Error('Upload HTTP ' + up.status + ' — check Colab is running');
+    const paths = await up.json();
+    const fileObjs = paths.map(p => ({ path: p, meta: { _type: 'gradio.FileData' } }));
+    const call = await fetch(base + '/gradio_api/call/extract_hbv', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: [fileObjs] })
+    });
+    if (!call.ok) throw new Error('Call HTTP ' + call.status + ' — check api_name="extract_hbv"');
+    const { event_id } = await call.json();
+    const rawJson = await new Promise((resolve, reject) => {
+      const es = new EventSource(base + '/gradio_api/call/extract_hbv/' + event_id);
+      es.addEventListener('complete', e => {
+        es.close();
+        try {
+          const arr = JSON.parse(e.data);
+          resolve(typeof arr[0] === 'string' ? arr[0] : JSON.stringify(arr[0]));
+        } catch (err) { reject(err); }
+      });
+      es.addEventListener('error', e => {
+        es.close();
+        reject(new Error(e.data || 'MedGemma stream interrupted — check Colab output'));
+      });
+    });
     const payload = JSON.parse(rawJson.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim());
     const dt = payload.date || '';
     const rows = (payload.results || []).filter(r => T[r.k]).map(r => {
@@ -1550,7 +1573,7 @@ async function mgScanFiles(fl) {
     S.mg.msg = rows.length ? `MedGemma extracted ${rows.length} markers! Review below and tap Save.` : 'No recognizable markers returned.';
     finishScan(rows, [], 1);
   } catch (e) {
-    S.mg.msg = 'Error: ' + (e.message || 'Check that your Colab notebook is running and copy the latest gradio.live URL.');
+    S.mg.msg = 'Error: ' + (e.message || 'Check that your Colab notebook is running.');
     render();
   }
 }
